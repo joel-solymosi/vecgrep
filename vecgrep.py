@@ -6,6 +6,7 @@ Find semantically similar lines/chunks in logs, code, and documents.
 
 import argparse
 import sys
+import time
 from pathlib import Path
 from typing import Iterator, List, Tuple, Optional
 from dataclasses import dataclass, field
@@ -21,6 +22,40 @@ CACHE_DIR = Path.home() / ".cache" / "vecgrep"
 
 # BGE models require instruction prefix for queries (not documents)
 BGE_QUERY_PREFIX = "Represent this sentence for searching relevant passages: "
+
+
+class DebugStats:
+    """Track and display processing statistics."""
+
+    def __init__(self, chunk_mode: str):
+        self.start_time = time.perf_counter()
+        self.total_processed = 0
+        self.chunk_mode = chunk_mode
+        self._last_update = 0
+
+    def update(self, count: int):
+        """Update processed count and refresh display."""
+        self.total_processed += count
+        now = time.perf_counter()
+        # Throttle updates to avoid excessive output
+        if now - self._last_update >= 0.1:
+            self._display()
+            self._last_update = now
+
+    def _display(self):
+        """Display stats on a single line at cursor position."""
+        elapsed = time.perf_counter() - self.start_time
+        rate = self.total_processed / elapsed if elapsed > 0 else 0
+        unit = "lines" if self.chunk_mode == "line" else "chunks"
+        # Use carriage return to overwrite line, write to stderr
+        sys.stderr.write(f"\r\033[K[debug] {self.total_processed} {unit} | {rate:.1f} {unit}/sec | {elapsed:.1f}s")
+        sys.stderr.flush()
+
+    def finish(self):
+        """Final stats display."""
+        self._display()
+        sys.stderr.write("\n")
+        sys.stderr.flush()
 
 
 @dataclass
@@ -318,6 +353,7 @@ def process_input(
     overlap: int,
     context_lines: int,
     batch_size: int = 64,
+    debug_stats: Optional[DebugStats] = None,
 ) -> Iterator[Match]:
     """Process input and yield matches above threshold."""
 
@@ -342,6 +378,10 @@ def process_input(
 
         # Compute similarities
         similarities = np.dot(embeddings, query_embedding.T).flatten()
+
+        # Update debug stats
+        if debug_stats:
+            debug_stats.update(len(batch))
 
         # Yield matches above threshold
         for i, (line_num, text, start_line, end_line) in enumerate(batch):
@@ -442,6 +482,8 @@ Examples:
                         help="Force CPU mode")
     parser.add_argument("--batch-size", type=int, default=64,
                         help="Batch size for encoding (default: 64)")
+    parser.add_argument("--debug", action="store_true",
+                        help="Show live processing speed stats")
 
     args = parser.parse_args()
 
@@ -490,6 +532,9 @@ Examples:
     has_files = bool(args.files)
     source_prefix = has_files  # Show source prefix when processing files
 
+    # Initialize debug stats if requested
+    debug_stats = DebugStats(chunk_mode) if args.debug else None
+
     def process_source(source_name: str, lines: List[Tuple[int, str]]):
         """Process a single source and print matches."""
         matches = process_input(
@@ -503,6 +548,7 @@ Examples:
             overlap=args.overlap,
             context_lines=args.context,
             batch_size=args.batch_size,
+            debug_stats=debug_stats,
         )
 
         for match in matches:
@@ -534,6 +580,10 @@ Examples:
             print("Reading from stdin (Ctrl+D to end)...", file=sys.stderr)
         lines = list(read_lines_from_stdin())
         process_source("stdin", lines)
+
+    # Finish debug stats
+    if debug_stats:
+        debug_stats.finish()
 
 
 if __name__ == "__main__":

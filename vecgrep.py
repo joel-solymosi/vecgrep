@@ -32,29 +32,81 @@ class DebugStats:
         self.total_processed = 0
         self.chunk_mode = chunk_mode
         self._last_update = 0
+        self._initialized = False
+        # Profiling accumulators
+        self.tokenize_time = 0.0
+        self.inference_time = 0.0
+        self.pooling_time = 0.0
+        self.similarity_time = 0.0
+        self.batch_count = 0
 
     def update(self, count: int):
         """Update processed count and refresh display."""
         self.total_processed += count
         now = time.perf_counter()
+        # Initialize display on first update
+        if not self._initialized:
+            self._init_display()
+            self._initialized = True
         # Throttle updates to avoid excessive output
         if now - self._last_update >= 0.1:
             self._display()
             self._last_update = now
 
+    def add_profile(self, tokenize: float, inference: float, pooling: float, similarity: float = 0.0):
+        """Add timing from one batch."""
+        self.tokenize_time += tokenize
+        self.inference_time += inference
+        self.pooling_time += pooling
+        self.similarity_time += similarity
+        self.batch_count += 1
+
     def _display(self):
-        """Display stats on a single line at cursor position."""
+        """Display stats on two lines at cursor position."""
         elapsed = time.perf_counter() - self.start_time
         rate = self.total_processed / elapsed if elapsed > 0 else 0
         unit = "lines" if self.chunk_mode == "line" else "chunks"
-        # Use carriage return to overwrite line, write to stderr
-        sys.stderr.write(f"\r\033[K[debug] {self.total_processed} {unit} | {rate:.1f} {unit}/sec | {elapsed:.1f}s")
+
+        # Build profile line
+        total_profiled = self.tokenize_time + self.inference_time + self.pooling_time + self.similarity_time
+        if total_profiled > 0:
+            tok_pct = 100 * self.tokenize_time / total_profiled
+            inf_pct = 100 * self.inference_time / total_profiled
+            pool_pct = 100 * self.pooling_time / total_profiled
+            profile_line = f"[profile] tok:{tok_pct:4.1f}% inf:{inf_pct:4.1f}% pool:{pool_pct:4.1f}%"
+        else:
+            profile_line = "[profile] waiting..."
+
+        # Move up one line, clear both lines, write both
+        sys.stderr.write(f"\033[2A\033[K[debug] {self.total_processed} {unit} | {rate:.1f} {unit}/sec | {elapsed:.1f}s\n\033[K{profile_line}\n")
+        sys.stderr.flush()
+
+    def _init_display(self):
+        """Initialize display with blank lines."""
+        sys.stderr.write("\n\n")
         sys.stderr.flush()
 
     def finish(self):
-        """Final stats display."""
-        self._display()
-        sys.stderr.write("\n")
+        """Final stats display with profiling breakdown."""
+        elapsed = time.perf_counter() - self.start_time
+        rate = self.total_processed / elapsed if elapsed > 0 else 0
+        unit = "lines" if self.chunk_mode == "line" else "chunks"
+
+        # Final summary
+        total_profiled = self.tokenize_time + self.inference_time + self.pooling_time + self.similarity_time
+
+        # Clear the live display (only if it was initialized)
+        if self._initialized:
+            sys.stderr.write(f"\033[2A\033[K[debug] {self.total_processed} {unit} | {rate:.1f} {unit}/sec | {elapsed:.1f}s\n\033[K")
+        else:
+            sys.stderr.write(f"[debug] {self.total_processed} {unit} | {rate:.1f} {unit}/sec | {elapsed:.1f}s\n")
+
+        if total_profiled > 0:
+            sys.stderr.write(f"\n[profile] {self.batch_count} batches:\n")
+            sys.stderr.write(f"  tokenize:   {self.tokenize_time:6.2f}s ({100*self.tokenize_time/total_profiled:5.1f}%)\n")
+            sys.stderr.write(f"  inference:  {self.inference_time:6.2f}s ({100*self.inference_time/total_profiled:5.1f}%)\n")
+            sys.stderr.write(f"  pooling:    {self.pooling_time:6.2f}s ({100*self.pooling_time/total_profiled:5.1f}%)\n")
+            sys.stderr.write(f"  similarity: {self.similarity_time:6.2f}s ({100*self.similarity_time/total_profiled:5.1f}%)\n")
         sys.stderr.flush()
 
 
@@ -113,7 +165,7 @@ class OnnxEmbedder:
         # Get input names for the model
         self.input_names = [inp.name for inp in self.session.get_inputs()]
 
-    def encode(self, texts: List[str], is_query: bool = False) -> np.ndarray:
+    def encode(self, texts: List[str], is_query: bool = False, debug_stats: Optional['DebugStats'] = None) -> np.ndarray:
         """Encode texts to normalized embeddings."""
         if not texts:
             return np.array([])
@@ -121,6 +173,8 @@ class OnnxEmbedder:
         if is_query:
             texts = [BGE_QUERY_PREFIX + t for t in texts]
 
+        # --- Tokenization ---
+        t0 = time.perf_counter()
         inputs = self.tokenizer(
             texts,
             padding=True,
@@ -140,12 +194,16 @@ class OnnxEmbedder:
                 "token_type_ids",
                 np.zeros_like(inputs["input_ids"])
             ).astype(np.int64)
+        t1 = time.perf_counter()
 
+        # --- Inference ---
         outputs = self.session.run(None, ort_inputs)
+        t2 = time.perf_counter()
 
         # outputs[0] is last_hidden_state: [batch, seq_len, hidden_dim]
         token_embeddings = outputs[0]
 
+        # --- Pooling ---
         # Mean pooling
         attention_mask = inputs["attention_mask"]
         input_mask_expanded = np.expand_dims(attention_mask, -1)
@@ -159,6 +217,15 @@ class OnnxEmbedder:
         # Normalize
         norms = np.linalg.norm(embeddings, axis=1, keepdims=True)
         embeddings = embeddings / norms
+        t3 = time.perf_counter()
+
+        # Record timing if profiling
+        if debug_stats:
+            debug_stats.add_profile(
+                tokenize=t1 - t0,
+                inference=t2 - t1,
+                pooling=t3 - t2,
+            )
 
         return embeddings
 
@@ -374,13 +441,16 @@ def process_input(
         texts = [text for _, text, _, _ in batch]
 
         # Encode batch (documents, not queries)
-        embeddings = embedder.encode(texts, is_query=False)
+        embeddings = embedder.encode(texts, is_query=False, debug_stats=debug_stats)
 
         # Compute similarities
+        t_sim_start = time.perf_counter()
         similarities = np.dot(embeddings, query_embedding.T).flatten()
+        t_sim_end = time.perf_counter()
 
         # Update debug stats
         if debug_stats:
+            debug_stats.similarity_time += t_sim_end - t_sim_start
             debug_stats.update(len(batch))
 
         # Yield matches above threshold
